@@ -1,0 +1,17 @@
+{
+  "owner": "SYNTHETIC-LAB",
+  "case": "CASE-000017",
+  "reviewer": "R-0012",
+  "action": "review_redacted_evidence",
+  "mode": "STATIC_ONLY",
+  "status": "granted",
+  "redacted": true,
+  "allow_strings": true,
+  "start_utc": "2026-12-15T00:00:00Z",
+  "end_utc": "2027-12-15T00:00:00Z",
+  "artifacts": {
+    "evidence-000001.bin": "449f45390407393c5a94e3670904598537b98b86b398d563479083832eea0269",
+    "evidence-000002.bin": "9135eef904f591ce50ac2a7da7594875919eb136775e07f01be16f5fabb90fc7",
+    "evidence-000003.bin": "43042d536a09dbd05a6c8eb6bf344ac022cfc3002716e7aa0548073f9ee6d0ed"
+  }
+}

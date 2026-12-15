@@ -1,0 +1,24 @@
+# Deny by default. Only the public files listed below belong in Git.
+*
+RESULT.md
+.local-receipts/
+receipts/
+*.receipt.json
+__pycache__/
+.pytest_cache/
+.DS_Store
+*.pyc
+
+!/.gitignore
+!/.github/
+!/.github/workflows/
+!/.github/workflows/ci.yml
+!/LICENSE
+!/README.md
+!/sec_lab.py
+!/test_sec_lab.py
+!/fixtures/
+!/fixtures/roe.json
+!/fixtures/evidence-000001.bin
+!/fixtures/evidence-000002.bin
+!/fixtures/evidence-000003.bin

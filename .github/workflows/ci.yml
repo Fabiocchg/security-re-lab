@@ -1,0 +1,55 @@
+name: CI
+"on": [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check public paths and blobs for private data
+        run: |
+          python3 -IBS - <<'PY'
+          import re
+          from subprocess import check_output
+
+          # Match the local login convention by shape without publishing any handles.
+          rules = {
+              "home_path": rb"[/\\](?:users|home)[/\\]",
+              "account": (
+                  rb"[a-z]{5,}([b-df-hj-np-tv-z])\1[b-df-hj-np-tv-z]{2}"
+                  rb"|(?<![\w.+-])@[a-z0-9][\w-]*"
+                  rb"|[\w.+%-]+@(?!example\.invalid(?![\w.-]))[\w.-]+\.[a-z]{2,}"
+              ),
+              "private_ip": rb"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b|\bfd[0-9a-f]{2}:(?:[0-9a-f]{0,4}:){2}",
+              "secret": (
+                  rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}"
+                  rb"|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|Bearer +)[\w.-]{16,}"
+                  rb"|(?:api[_-]?key|token|password|secret)\s*[:=]\s*['\"]?[\w./+-]{8,}"
+              ),
+          }
+          entries = check_output(["git", "ls-files", "--stage", "-z"]).split(b"\0")
+          hits = dict.fromkeys(rules, 0)
+          for entry in filter(None, entries):
+              meta, path = entry.split(b"\t", 1)
+              blob = check_output(["git", "cat-file", "blob", meta.split()[1]])
+              for label, pattern in rules.items():
+                  if re.search(pattern, path, re.I) or re.search(pattern, blob, re.I):
+                      hits[label] += 1
+          print(hits)
+          if not entries[0] or any(hits.values()):
+              raise SystemExit("Empty index or private data pattern found. Review locally.")
+          PY
+      - name: Run offline tests
+        run: python3 -IBS -m unittest discover -s . -p 'test_sec_lab.py' -v
