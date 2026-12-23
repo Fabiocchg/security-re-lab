@@ -1,0 +1,16 @@
+[package]
+name = "rust-gate"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rust_gate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-gate"
+path = "src/main.rs"
+
+[dependencies]
+
+[dev-dependencies]
