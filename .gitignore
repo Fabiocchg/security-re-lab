@@ -22,6 +22,10 @@ target/
 .DS_Store
 *.pyc
 
+# Internal review notes and local secrets: never publish.
+/docs/RUST-GATE-SECURITY-AUDIT.md
+.webui_secret_key
+
 !/.gitignore
 !/.github/
 !/.github/workflows/
