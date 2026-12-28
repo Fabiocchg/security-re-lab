@@ -109,7 +109,7 @@ fn spaced_continued_and_unicode_commands_keep_the_start_line() {
     ] {
         fs::write(dir.join("notes.txt"), format!("ordinary\n{command}\n")).unwrap();
         let out = run(&dir, &["--json", "."], 3);
-        assert!(out.contains(&format!(r#""line":2,"path":"notes.txt","rule":"{rule}""#)));
+        assert!(out.contains(&format!(r#""line":2,"path":"entry-0001","rule":"{rule}""#)));
         assert!(out.contains(r#""finding_count":1"#));
     }
 }
@@ -194,7 +194,8 @@ fn symlink_cycles_and_directory_back_edges_are_reviewed_without_recursing() {
     symlink("a", dir.join("b")).unwrap();
     symlink("self", dir.join("self")).unwrap();
     symlink("..", dir.join("sub/up")).unwrap();
-    let output = run(&dir, &["--json", "."], 2);
+    let output = run(&dir, &["--json", "."], 4);
+    assert!(output.contains("NO_DATA"));
     assert_eq!(output.matches(r#""rule":"symlink_loop""#).count(), 4);
     assert!(output.contains(r#""files_scanned":0"#));
 }
@@ -208,7 +209,7 @@ fn parent_after_a_link_can_escape_even_when_the_raw_path_looks_internal() {
     symlink(".", root.join("alias")).unwrap();
     symlink("alias/../outside", root.join("jump")).unwrap();
     let output = run(&dir, &["skill", "--json"], 3);
-    assert!(output.contains(r#""path":"jump","rule":"symlink_escape""#));
+    assert!(output.contains(r#""path":"entry-0002","rule":"symlink_escape""#));
     assert!(!output.contains("outside") && !output.contains("eval_exec"));
 }
 
@@ -550,6 +551,7 @@ fn repeated_text_does_not_stall_the_scan() {
         ".send ",
         "client.",
         "curl -o f ",
+        "eyJabcdefgh-",
     ] {
         fs::write(dir.join("notes.txt"), unit.repeat((1 << 15) / unit.len())).unwrap();
         let start = std::time::Instant::now();
@@ -571,10 +573,12 @@ fn hardcoded_values_report_only_location_and_rule_in_both_formats() {
         let value = format!("{prefix}{tail}");
         fs::write(dir.join("data.txt"), format!("# Line one\n{value}\n")).unwrap();
         let output = run(&dir, &["--json", "."], 3);
-        assert!(output.contains(r#"{"line":2,"path":"data.txt","rule":"hardcoded_secret"}"#));
+        assert!(output.contains(r#"{"line":2,"path":"entry-0001","rule":"hardcoded_secret"}"#));
         let human = run(&dir, &["."], 3);
         assert!(
-            human.contains("hardcoded_secret") && human.contains("data.txt") && human.contains('2')
+            human.contains("hardcoded_secret")
+                && human.contains("entry-0001")
+                && human.contains('2')
         );
         for text in [
             output,
@@ -582,19 +586,30 @@ fn hardcoded_values_report_only_location_and_rule_in_both_formats() {
             run(&dir, &["--summary-only", "."], 3),
             run(&dir, &["--json", ".", "--summary-only"], 3),
         ] {
-            assert!(!text.contains(prefix) && !text.contains(tail));
+            assert!(!text.contains(prefix) && !text.contains(tail) && !text.contains("data.txt"));
         }
     }
 }
 
 #[test]
-fn size_boundary_and_non_text_require_review() {
+fn size_boundary_is_inclusive_and_unscanned_input_is_an_error() {
     let dir = fixture();
     let file = dir.join("blob");
     fs::write(&file, vec![b'a'; 1 << 20]).unwrap();
     run(&dir, &["--json", "."], 0);
     fs::write(&file, vec![b'a'; (1 << 20) + 1]).unwrap();
-    assert!(run(&dir, &["--json", "."], 2).contains("oversized_file"));
+    let output = run(&dir, &["--json", "."], 4);
+    assert!(output.contains("oversized_file") && output.contains(r#""files_scanned":0"#));
+    fs::write(dir.join("other"), "eval(input)").unwrap();
+    let mixed = run(&dir, &["--json", "."], 4);
+    assert!(mixed.contains("OVERSIZED_FILE") && mixed.contains("eval_exec"));
+    assert!(mixed.contains(r#""files_scanned":1"#));
+}
+
+#[test]
+fn binary_data_still_gets_inspected() {
+    let dir = fixture();
+    let file = dir.join("blob");
     for bytes in [b"\xff\x01", b"a\0"] {
         fs::write(&file, bytes).unwrap();
         assert!(run(&dir, &["--json", "."], 2).contains("binary_file"));
@@ -608,12 +623,13 @@ fn size_boundary_and_non_text_require_review() {
 fn summary_preserves_counts_and_highest_severity_without_rows() {
     let dir = fixture();
     let args = ["--summary-only", ".", "--json"];
-    assert!(!run(&dir, &args, 0).contains(r#""findings""#));
+    assert!(!run(&dir, &args, 4).contains(r#""findings""#));
     fs::write(dir.join("a.bin"), b"\xff").unwrap();
     assert!(run(&dir, &args, 2).contains(r#""FIRST_FAIL":"BINARY_FILE""#));
     fs::write(dir.join("z.txt"), "exec(input)").unwrap();
     let full = run(&dir, &["--json", "."], 3);
-    assert!(full.find("a.bin").unwrap() < full.find("z.txt").unwrap());
+    assert!(full.find("entry-0001").unwrap() < full.find("entry-0002").unwrap());
+    assert!(!full.contains("a.bin") && !full.contains("z.txt"));
     assert_eq!(
         run(&dir, &args, 3).trim_end(),
         r#"{"FIRST_FAIL":"EVAL_EXEC","exit_code":3,"files_scanned":2,"finding_count":2,"status":"BLOCK","verdict":"BLOCK"}"#
@@ -636,7 +652,8 @@ fn sorted_results_and_highest_severity_win_without_leaking_unsafe_filenames() {
     let args = ["--json", dir.to_str().unwrap()];
     let a = run(&dir, &args, 3);
     assert_eq!(a, run(&dir, &args, 3));
-    assert!(a.find("nested/a").unwrap() < a.find("\"z\"").unwrap());
+    assert!(a.find("entry-0004").unwrap() < a.find("entry-0006").unwrap());
+    assert!(!a.contains("nested") && !a.contains("\"z\""));
     assert!(!a.contains("untrusted") && !a.contains("canary"));
     assert!(a.contains("sensitive_env_read"));
 }
@@ -657,4 +674,237 @@ fn help_usage_and_missing_input_have_distinct_exits() {
         assert!(run(&dir, args, 4).contains("USAGE"));
     }
     assert!(!run(&dir, &["--json", "missing-canary"], 4).contains("missing-canary"));
+}
+
+#[test]
+fn empty_trees_never_pass_in_either_mode() {
+    let dir = fixture();
+    for args in [&["--json", "."][..], &["--json", "--summary-only", "."]] {
+        let out = run(&dir, args, 4);
+        assert!(out.contains("NO_DATA") && out.contains(r#""files_scanned":0"#));
+    }
+    fs::create_dir(dir.join("nested")).unwrap();
+    assert!(run(&dir, &["."], 4).contains("no_data"));
+    fs::write(dir.join("nested/empty"), "").unwrap();
+    run(&dir, &["--json", "."], 0);
+}
+
+#[test]
+fn finance_names_are_excluded_before_even_looking_up_the_target() {
+    let dir = fixture();
+    let notice = "finance scope: skipped, not checked";
+    // Neither target exists. A metadata lookup would give IO instead.
+    for path in ["fin-synthetic", "FiN-synthetic/absent"] {
+        let out = run(&dir, &["--json", path], 4);
+        assert!(out.contains(notice) && !out.contains("synthetic") && !out.contains("IO\""));
+    }
+    symlink("../never-open", dir.join("fin-synthetic")).unwrap();
+    fs::write(dir.join("ordinary"), "clean").unwrap();
+    let out = run(&dir, &["--json", "."], 2);
+    assert!(out.contains(notice) && out.contains(r#""files_scanned":1"#));
+    assert!(!out.contains("symlink") && !out.contains("synthetic"));
+    assert!(run(&dir, &["."], 2).contains(notice));
+}
+
+#[test]
+fn archive_signatures_at_arbitrary_offsets_cannot_pass_or_hide_the_stub() {
+    let dir = fixture();
+    let file = dir.join("plain");
+    for pair in [[3, 4], [5, 6], [7, 8], [1, 2], [6, 6], [6, 7]] {
+        let mut data = b"ordinary prefix".to_vec();
+        data.extend([b'P', b'K', pair[0], pair[1]]);
+        fs::write(&file, &data).unwrap();
+        assert!(run(&dir, &["--json", "."], 2).contains("zip_archive"));
+        let mut stub = b"eval(input)\n".to_vec();
+        stub.extend(data);
+        fs::write(&file, stub).unwrap();
+        let out = run(&dir, &["--json", "."], 3);
+        assert!(out.contains("zip_archive") && out.contains("eval_exec"));
+    }
+    for offset in [0, 7, 257, 513] {
+        let mut data = vec![b' '; offset];
+        data.extend([b'u', b's', b't', b'a', b'r', 0]);
+        fs::write(&file, data).unwrap();
+        assert!(run(&dir, &["--json", "."], 3).contains("unsupported_archive"));
+    }
+    fs::write(file, "PK ordinary mustard").unwrap();
+    run(&dir, &["--json", "."], 0);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn bytecode_is_checked_by_suffix_and_magic_even_in_cache_directories() {
+    let dir = fixture();
+    fs::create_dir(dir.join("__pycache__")).unwrap();
+    for name in ["unit.PyC", "unit.pyo"] {
+        fs::write(dir.join(name), "placeholder").unwrap();
+        assert!(run(&dir, &["--json", name], 2).contains("compiled_bytecode"));
+    }
+    let file = dir.join("__pycache__/renamed");
+    let mut header = vec![0xa7, 13, 13, 10];
+    header.resize(16, 0);
+    header.push(0xe3);
+    fs::write(&file, &header).unwrap();
+    let out = run(&dir, &["--json", "."], 2);
+    assert_eq!(out.matches("compiled_bytecode").count(), 3);
+    header[4] = 1;
+    fs::write(&file, &header).unwrap();
+    assert!(run(&dir, &["--json", "."], 3).contains("unchecked_pyc"));
+    header[4] = 3;
+    fs::write(&file, &header).unwrap();
+    run(&dir, &["--json", "."], 2);
+    for name in [b"exec", b"eval"] {
+        let mut bytes = header.clone();
+        bytes.extend([0xda, 4]);
+        bytes.extend(name);
+        fs::write(&file, bytes).unwrap();
+        assert!(run(&dir, &["--json", "."], 3).contains("eval_exec"));
+    }
+}
+
+#[test]
+fn declarations_cover_prose_but_never_authorize_code_urls() {
+    for manifest in [
+        "README.md",
+        "SKILL.md",
+        "manifest.json",
+        "package.json",
+        "skill.json",
+        "pyproject.toml",
+    ] {
+        let dir = fixture();
+        let url = "https://example.invalid/marker";
+        fs::write(dir.join(manifest), format!("\"{url}\"")).unwrap();
+        fs::write(dir.join("notes.md"), format!("see {url}")).unwrap();
+        run(&dir, &["--json", "."], 0);
+        for (name, prefix) in [("A.js", ""), ("run", "#!/bin/sh\n"), (".hidden", "")] {
+            fs::write(dir.join(name), format!("{prefix}endpoint = '{url}'")).unwrap();
+            let out = run(&dir, &["--json", "."], 2);
+            assert!(out.contains(r#""rule":"declared_external_url""#));
+            assert!(
+                !out.contains("undeclared") && !out.contains("marker") && !out.contains("invalid")
+            );
+        }
+    }
+    let dir = fixture();
+    fs::write(dir.join("run.py"), "x = 'WSS://example.invalid/ws'").unwrap();
+    assert!(run(&dir, &["--json", "."], 2).contains("undeclared_external_url"));
+    for url in [
+        "http://example.invalid",
+        "https://[broken",
+        "https://0x7f01",
+        "ftp://example.invalid",
+    ] {
+        fs::write(dir.join("README.md"), url).unwrap();
+        assert!(run(&dir, &["--json", "README.md"], 2).contains("suspicious_url"));
+    }
+    fs::write(dir.join("run.py"), "x = 'http://localhost:9000/'").unwrap();
+    run(&dir, &["--json", "run.py"], 0);
+}
+
+#[test]
+fn compatibility_sequences_and_format_controls_cannot_hide_calls() {
+    let dir = fixture();
+    for sample in [
+        "ⓔⓥⓐⓛ（input）",
+        "ℯ\u{e0001}v\u{600}a\u{110bd}l(input)",
+        "e\u{13430}x\u{1bca0}e\u{1d173}c(input)",
+        "e\u{e0078}v\u{6dd}al(input)",
+        "ｅ\u{2066}ｘｅｃ（input）",
+    ] {
+        fs::write(dir.join("note"), format!("clean\n{sample}")).unwrap();
+        let out = run(&dir, &["--json", "."], 3);
+        assert!(out.contains("eval_exec") && out.contains(r#""line":2"#));
+    }
+    fs::write(dir.join("note"), "oſ.ſyﬆem('example')").unwrap();
+    assert!(run(&dir, &["--json", "."], 2).contains("subprocess_spawn"));
+}
+
+#[test]
+fn ordinary_spawn_calls_get_review_and_cannot_downgrade_a_block() {
+    let dir = fixture();
+    for sample in [
+        "subprocess.run(['demo'])",
+        "subprocess . Popen \n (args)",
+        "subprocess.check_call(args)",
+        "subprocess.check_output(args)",
+        "from subprocess import run\nrun(args)",
+        "os.system(name)",
+        "child_process.spawn('demo')",
+        "require('node:child_process').execFile('demo')",
+        "Command::new(name).spawn()",
+    ] {
+        fs::write(dir.join("input.py"), sample).unwrap();
+        assert!(run(&dir, &["--json", "."], 2).contains("subprocess_spawn"));
+    }
+    fs::write(
+        dir.join("input.py"),
+        "import subprocess\nrun(input)\nsubprocess.runner(x)",
+    )
+    .unwrap();
+    run(&dir, &["--json", "."], 0);
+    fs::write(dir.join("input.py"), "subprocess.call(argv)\neval(x)").unwrap();
+    let out = run(&dir, &["--json", "."], 3);
+    assert!(out.contains("subprocess_spawn") && out.contains("eval_exec"));
+}
+
+#[test]
+fn synthetic_secret_shapes_block_even_in_documents_without_echo() {
+    let dir = fixture();
+    let file = dir.join("README.md");
+    let mut shapes = vec![
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("AIza", 35),
+        ("ghp_", 24),
+        ("gho_", 24),
+        ("ghu_", 24),
+        ("ghs_", 24),
+        ("ghr_", 24),
+        ("github_pat_", 32),
+        ("glpat-", 20),
+        ("xoxb-", 20),
+        ("xoxp-", 20),
+        ("xoxa-", 20),
+        ("xoxr-", 20),
+        ("xoxs-", 20),
+        ("sk-", 24),
+        ("sk_live_", 24),
+        ("rk_live_", 24),
+        ("Bearer ", 18),
+        ("sb_secret_", 24),
+        ("npm_", 36),
+        ("hf_", 34),
+        ("123456789:AA", 33),
+        ("api_key = ", 16),
+        ("password: ", 12),
+    ]
+    .into_iter()
+    .map(|(head, size)| format!("{head}{}", "Z".repeat(size)))
+    .collect::<Vec<_>>();
+    shapes.push(format!("eyJ{}.example.demo", "A".repeat(12)));
+    shapes.push(format!(
+        "https://demo:{}{}example.invalid",
+        "Z".repeat(9),
+        '@'
+    ));
+    for shape in shapes {
+        for value in [shape.clone(), format!("NAME = \"{shape}\"")] {
+            fs::write(&file, value).unwrap();
+            let out = run(&dir, &["--json", "."], 3);
+            assert!(out.contains("hardcoded_secret") && !out.contains(&shape));
+            assert!(!out.contains("ZZZZ") && !out.contains("example.invalid"));
+        }
+    }
+    fs::write(&file, "from os import getenv\ntoken = getenv('NAME')\nsecret: false\npassword: null\napi_key = $VALUE\nmy-task-list\n").unwrap();
+    run(&dir, &["--json", "."], 0);
+}
+
+#[test]
+fn the_finding_limit_must_not_hide_a_later_read_error() {
+    let dir = fixture();
+    fs::write(dir.join("a"), "eval(input)\n".repeat(4100)).unwrap();
+    fs::write(dir.join("b"), vec![b'x'; (1 << 20) + 1]).unwrap();
+    let out = run(&dir, &["--json", "--summary-only", "."], 4);
+    assert!(out.contains("FINDING_LIMIT") && out.contains(r#""finding_count":4097"#));
 }

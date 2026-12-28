@@ -2,7 +2,11 @@
 //! Use a stable local tree without concurrent writers. No content is executed.
 #![forbid(unsafe_code)]
 
+mod unicode;
+mod urls;
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -15,9 +19,10 @@ const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = MAX_FILES * (MAX_DEPTH + 1);
 const MAX_LINK_HOPS: usize = 40;
 const MAX_FINDINGS: usize = 4096;
-const CODE_SUFFIXES: [&str; 21] = [
+const CODE_SUFFIXES: &[&str] = &[
     "sh", "bash", "zsh", "ksh", "fish", "py", "js", "ts", "mjs", "cjs", "jsx", "tsx", "rb", "pl",
-    "php", "lua", "ps1", "psm1", "bat", "cmd", "vbs",
+    "php", "lua", "ps1", "psm1", "bat", "cmd", "vbs", "rs", "go", "java", "c", "cpp", "cs",
+    "swift", "pyw", "mts", "cts",
 ];
 
 // O_NOFOLLOW_ANY on Darwin, O_NOFOLLOW on Linux, plus O_NONBLOCK for both.
@@ -60,6 +65,7 @@ impl Verdict {
 
 #[derive(Debug)]
 pub struct Finding {
+    /// Opaque position in the sorted traversal, never a caller-supplied name.
     pub path: String,
     pub rule: &'static str,
     /// One-based for content, absent for filesystem findings.
@@ -94,30 +100,20 @@ impl Report {
                 path: ".".into(),
                 rule: "finding_limit",
                 line: None,
-                severity: Block,
+                severity: Block.max(severity),
             }),
-            _ => (),
+            _ => {
+                let limit = &mut self.findings[MAX_FINDINGS];
+                limit.severity = limit.severity.max(severity);
+            }
         }
     }
 }
 
-// Output uses only validated, relative components. Never render a raw OS error or link target.
-fn label(path: &Path) -> String {
-    path.iter()
-        .map(|part| {
-            part.to_str()
-                .filter(|s| {
-                    s.len() <= 96
-                        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                        && !secret(s)
-                        && !s.contains("sk-")
-                })
-                .unwrap_or("[redacted]")
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+fn excluded(name: &OsStr) -> bool {
+    name.as_encoded_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"fin-"))
 }
 
 fn escapes(path: &Path, mut depth: usize) -> bool {
@@ -135,8 +131,11 @@ fn escapes(path: &Path, mut depth: usize) -> bool {
 #[derive(Default)]
 struct Walk {
     entries: usize,
+    visited: usize,
     files: usize,
-    links: BTreeMap<PathBuf, PathBuf>,
+    links: BTreeMap<PathBuf, (PathBuf, String)>,
+    urls: urls::Urls,
+    skipped: bool,
 }
 
 // Expand only links already observed by the walk, never a destination on disk.
@@ -144,7 +143,7 @@ struct Walk {
 fn link_rule(
     root: &Path,
     link: &Path,
-    links: &BTreeMap<PathBuf, PathBuf>,
+    links: &BTreeMap<PathBuf, (PathBuf, String)>,
 ) -> (&'static str, Verdict) {
     let mut resolved = PathBuf::new();
     let mut stack = vec![(Path::new(""), link.components())];
@@ -158,7 +157,7 @@ fn link_rule(
             Some(Component::ParentDir) if resolved.pop() => (),
             Some(Component::Normal(name)) => {
                 resolved.push(name);
-                let Some((path, dest)) = links.get_key_value(&resolved) else {
+                let Some((path, (dest, _))) = links.get_key_value(&resolved) else {
                     continue;
                 };
                 if stack.iter().any(|(active, _)| *active == path) {
@@ -225,6 +224,14 @@ fn read_file(path: &Path, before: &Metadata) -> io::Result<Vec<u8>> {
 /// Links are inspected lexically, never resolved. Any incomplete read fails closed.
 pub fn scan(target: &Path) -> io::Result<Report> {
     let mut report = Report::default();
+    // Check the whole lexical path first, including the cwd for relative input.
+    // Never stat, open or resolve an excluded name.
+    let absolute = std::path::absolute(target)?;
+    if absolute.iter().any(excluded) {
+        report.add(".", None, "finance_scope_skipped", Review);
+        report.add(".", None, "no_data", Verdict::Error);
+        return Ok(report);
+    }
     if target.components().any(|c| c == Component::ParentDir) {
         report.add(".", None, "path_escape", Block);
         return Ok(report);
@@ -239,10 +246,17 @@ pub fn scan(target: &Path) -> io::Result<Report> {
     }
     let mut walk = Walk::default();
     visit(&root, Path::new(""), 0, &mut walk, &mut report)?;
-    let absolute = std::path::absolute(root)?;
-    for link in walk.links.keys() {
+    for (link, (_, display)) in &walk.links {
         let (rule, severity) = link_rule(&absolute, link, &walk.links);
-        report.add(&label(link), None, rule, severity);
+        report.add(display, None, rule, severity);
+    }
+    walk.urls.finish(&mut report);
+    if walk.skipped {
+        report.add(".", None, "finance_scope_skipped", Review);
+    }
+    // Preserve explicit filesystem denials (e.g. an escaping link).
+    if report.files_scanned == 0 && report.verdict() < Block {
+        report.add(".", None, "no_data", Verdict::Error);
     }
     report
         .findings
@@ -259,17 +273,19 @@ fn visit(
 ) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     let name = path.file_name().unwrap_or_default();
-    let display = match (depth, meta.is_dir()) {
-        (0, true) => ".".to_string(),
-        (0, false) => label(Path::new(name)),
-        _ => label(rel),
+    let display = if depth == 0 && meta.is_dir() {
+        ".".to_owned()
+    } else {
+        walk.visited += 1;
+        format!("entry-{:04}", walk.visited)
     };
     let parent_depth = depth.saturating_sub(1);
     if meta.is_symlink() {
         if depth == 0 {
             report.add(&display, None, "symlink_escape", Block);
         } else {
-            walk.links.insert(rel.to_owned(), fs::read_link(path)?);
+            walk.links
+                .insert(rel.to_owned(), (fs::read_link(path)?, display));
         }
     } else if matches!(name.to_str(), Some(".ssh" | ".aws" | ".env"))
         || name.as_encoded_bytes().starts_with(b".env.")
@@ -298,6 +314,10 @@ fn visit(
         walk.entries += children.len();
         children.sort();
         for child in children {
+            if excluded(&child) {
+                walk.skipped = true;
+                continue;
+            }
             visit(
                 &path.join(&child),
                 &rel.join(child),
@@ -319,7 +339,7 @@ fn visit(
             return Ok(());
         }
         if meta.len() > MAX_BYTES {
-            report.add(&display, None, "oversized_file", Review);
+            report.add(&display, None, "oversized_file", Verdict::Error);
             return Ok(());
         }
         let bytes = read_file(path, &meta)?;
@@ -336,23 +356,232 @@ fn visit(
             || name.as_encoded_bytes().starts_with(b".")
             || text.starts_with("#!")
             || meta.mode() & 0o111 != 0;
-        inspect(&text, &display, parent_depth, code, report);
+        inspect_bytes(&bytes, &suffix, &display, report);
+        let folded = unicode::fold(&text);
+        walk.urls.record(&folded, name, &display, code, report);
+        inspect(&folded, &display, parent_depth, code, report);
         report.files_scanned += 1;
     }
     Ok(())
+}
+
+// Inspect raw bytes before lossy UTF-8 conversion. Never unpack an archive
+// or load the bytecode. The text pass still checks any executable preamble.
+fn inspect_bytes(data: &[u8], suffix: &OsStr, path: &str, report: &mut Report) {
+    if data.windows(4).any(|w| {
+        matches!(
+            w,
+            [b'P', b'K', 3, 4]
+                | [b'P', b'K', 5, 6]
+                | [b'P', b'K', 7, 8]
+                | [b'P', b'K', 1, 2]
+                | [b'P', b'K', 6, 6 | 7]
+                | [b'P', b'K', 5, 5]
+        )
+    }) {
+        report.add(path, None, "zip_archive", Review);
+    }
+    let compressed: &[&[u8]] = &[
+        b"\x1f\x8b",
+        b"BZh",
+        b"\xfd7zXZ\0",
+        b"7z\xbc\xaf'\x1c",
+        b"\x28\xb5\x2f\xfd",
+    ];
+    if data
+        .windows(6)
+        .any(|w| &w[..5] == b"ustar" && matches!(w[5], 0 | b' '))
+        || data.ends_with(b"ustar")
+        || compressed.iter().any(|magic| data.starts_with(magic))
+    {
+        report.add(path, None, "unsupported_archive", Block);
+    }
+
+    // CPython magic ends in CRLF. A marshalled code object at byte 16
+    // also covers versions outside the known interpreter number ranges.
+    let magic = matches!(data, [lo, hi, 13, 10, ..]
+        if matches!(u16::from_le_bytes([*lo, *hi]), 3000..=4999 | 60000..=62999)
+        || matches!(data.get(16), Some(0x63 | 0xe3)));
+    if magic || suffix == "pyc" || suffix == "pyo" {
+        report.add(path, None, "compiled_bytecode", Review);
+        if data.get(4..8) == Some(&1u32.to_le_bytes()) {
+            report.add(path, None, "unchecked_pyc", Block);
+        }
+        if data.windows(6).any(|w| {
+            matches!(w[0], 0x5a | 0xda | 0x7a | 0xfa)
+                && w[1] == 4
+                && matches!(&w[2..], b"eval" | b"exec")
+        }) {
+            report.add(path, None, "eval_exec", Block);
+        }
+    }
 }
 
 fn ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn secret(s: &str) -> bool {
-    s.contains("sb_secret_")
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn token_body(s: &str, min: usize) -> bool {
+    s.as_bytes()
+        .get(..min)
+        .is_some_and(|v| v.iter().copied().all(token_byte))
+}
+
+fn literal_setting(left: &str, right: &str) -> bool {
+    let key = left.trim_end().trim_end_matches(['"', '\'']);
+    if ![
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_key",
+        "access-key",
+        "accesskey",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "pwd",
+    ]
+    .iter()
+    .any(|k| key.ends_with(k))
+    {
+        return false;
+    }
+    let value = right.trim_start();
+    if [
+        "os.getenv",
+        "os.environ",
+        "process.env",
+        "std::env",
+        "getenv(",
+    ]
+    .iter()
+    .any(|p| value.starts_with(p))
+        || matches!(
+            value.split(|c| !ident(c)).next(),
+            Some("true" | "false" | "none" | "null")
+        )
+    {
+        return false;
+    }
+    let value = value.strip_prefix(['\'', '"']).unwrap_or(value);
+    value
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !"'\"$<>{}[],;=".contains(*c))
+        .take(4)
+        .count()
+        == 4
+}
+
+fn secret(line: &str) -> bool {
+    if line.len() < 3 {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    let s = lower.as_str();
+    let boundary = |i| !s[..i].ends_with(|c: char| c.is_ascii_alphanumeric());
+    // Keep the original short markers, even on truncated input.
+    if s.contains("sb_secret_")
         || s.contains("ghp_")
-        || s.match_indices("sk-")
-            .any(|(i, _)| !s[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
-        || s.split_once("-----BEGIN ")
-            .is_some_and(|(_, rest)| rest.contains("PRIVATE KEY-----"))
+        || s.match_indices("sk-").any(|(i, _)| boundary(i))
+        || s.split_once("-----begin ")
+            .is_some_and(|(_, rest)| rest.contains("private key-----"))
+    {
+        return true;
+    }
+    for (prefix, min) in [
+        ("akia", 16),
+        ("asia", 16),
+        ("aiza", 35),
+        ("gho_", 12),
+        ("ghu_", 12),
+        ("ghs_", 12),
+        ("ghr_", 12),
+        ("github_pat_", 12),
+        ("glpat-", 12),
+        ("xoxb-", 12),
+        ("xoxp-", 12),
+        ("xoxa-", 12),
+        ("xoxr-", 12),
+        ("xoxs-", 12),
+        ("sk_", 12),
+        ("rk_live_", 12),
+        ("npm_", 36),
+        ("hf_", 34),
+        ("pypi-", 16),
+        ("xapp-", 12),
+        ("ya29.", 16),
+    ] {
+        if s.match_indices(prefix).any(|(i, _)| {
+            (boundary(i) || matches!(prefix, "akia" | "asia" | "aiza"))
+                && token_body(&s[i + prefix.len()..], min)
+        }) {
+            return true;
+        }
+    }
+    if s.match_indices("bearer").any(|(i, _)| {
+        let body = &s[i + 6..];
+        boundary(i)
+            && body.starts_with([' ', '\t'])
+            && body
+                .trim_start()
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|v| v.iter().all(|&b| token_byte(b) || b".~+/".contains(&b)))
+    }) {
+        return true;
+    }
+    // A compact JWT has three nonempty base64url segments. Only walk a
+    // candidate header once, even if it repeats the marker many times.
+    let mut header_end = 0;
+    if s.match_indices("eyj").any(|(i, _)| {
+        let body = &s[i + 3..];
+        if i < header_end || !boundary(i) || !token_body(body, 8) {
+            return false;
+        }
+        let segment = |c: char| c.is_ascii() && token_byte(c as u8);
+        let after_header = body.trim_start_matches(segment);
+        header_end = s.len() - after_header.len();
+        after_header.strip_prefix('.').is_some_and(|tail| {
+            token_body(tail, 1)
+                && tail
+                    .trim_start_matches(segment)
+                    .strip_prefix('.')
+                    .is_some_and(|sig| token_body(sig, 1))
+        })
+    }) {
+        return true;
+    }
+    if s.match_indices("://").any(|(i, _)| {
+        let authority = s[i + 3..]
+            .split(|c: char| c.is_whitespace() || "/?#\"'".contains(c))
+            .next()
+            .unwrap_or("");
+        authority
+            .rsplit_once('@')
+            .and_then(|(auth, _)| auth.split_once(':'))
+            .is_some_and(|(user, pass)| !user.is_empty() && !pass.is_empty())
+    }) {
+        return true;
+    }
+    s.match_indices([':', '=']).any(|(i, sep)| {
+        let (left, right) = (&s[..i], &s[i + 1..]);
+        let digits = left
+            .bytes()
+            .rev()
+            .take(11)
+            .take_while(u8::is_ascii_digit)
+            .count();
+        (sep == ":"
+            && (8..=10).contains(&digits)
+            && right.starts_with("aa")
+            && token_body(right, 35))
+            || literal_setting(left, right)
+    })
 }
 
 fn sensitive(name: &str) -> bool {
@@ -903,6 +1132,54 @@ fn unpacks(before: &str, word: &str, rest: &str) -> bool {
     }
 }
 
+fn spawns(word: &str, rest: &str, imported_subprocess: bool) -> bool {
+    let python = [
+        "run",
+        "call",
+        "Popen",
+        "check_call",
+        "check_output",
+        "getoutput",
+        "getstatusoutput",
+    ];
+    let method = |names: &[&str]| {
+        names
+            .iter()
+            .any(|name| after(rest, &[".", name, "("]).is_some())
+    };
+    match word {
+        "subprocess" => method(&python),
+        "os" => method(&[
+            "system",
+            "popen",
+            "spawnl",
+            "spawnle",
+            "spawnlp",
+            "spawnlpe",
+            "spawnv",
+            "spawnve",
+            "spawnvp",
+            "spawnvpe",
+            "posix_spawn",
+            "posix_spawnp",
+        ]),
+        "Command" => {
+            after(rest, &["::", "new", "("]).is_some() || rest.trim_start().starts_with('(')
+        }
+        "spawn"
+        | "spawnSync"
+        | "execFile"
+        | "execFileSync"
+        | "execSync"
+        | "create_subprocess_exec"
+        | "create_subprocess_shell"
+        | "ProcessBuilder"
+        | "Popen" => rest.trim_start().starts_with('('),
+        "child_process" => method(&["fork"]),
+        _ => imported_subprocess && python.contains(&word) && rest.trim_start().starts_with('('),
+    }
+}
+
 fn sends_data(before: &str, word: &str, rest: &str) -> bool {
     let is = |names: &[&str]| names.iter().any(|name| word.eq_ignore_ascii_case(name));
     // `nc` is also the end of the licence name `BY-NC` and of `data.nc`.
@@ -946,46 +1223,7 @@ fn path_escape(line: &str, depth: usize) -> bool {
             })
 }
 
-// Targeted fold for invisible formatting, fullwidth and mathematical Latin
-// spellings and selected lookalikes. This is not full Unicode NFKC.
-fn fold(c: char) -> Option<char> {
-    Some(match c {
-        '\u{ad}'
-        | '\u{34f}'
-        | '\u{61c}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}'
-        | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}' => return None,
-        '！'..='～' => (b'!' + (c as u32 - 0xff01) as u8) as char,
-        '\u{2223}' | '\u{2758}' => '|',
-        '\u{00aa}' | '\u{1d43}' | '\u{2090}' | '\u{430}' => 'a',
-        '\u{1d9c}' | '\u{217d}' | '\u{441}' => 'c',
-        '\u{1d49}' | '\u{2091}' | '\u{2147}' | '\u{212f}' | '\u{435}' => 'e',
-        '\u{02e1}' | '\u{2097}' | '\u{217c}' | '\u{2113}' => 'l',
-        '\u{1d5b}' | '\u{1d65}' | '\u{2174}' | '\u{3bd}' | '\u{475}' => 'v',
-        '\u{02e3}' | '\u{2093}' | '\u{2179}' | '\u{445}' => 'x',
-        '𝐀'..='𝚣' => {
-            let i = ((c as u32 - 0x1d400) % 52) as u8;
-            if i < 26 {
-                (b'A' + i) as char
-            } else {
-                (b'a' + (i - 26)) as char
-            }
-        }
-        _ => c,
-    })
-}
-
 fn inspect(text: &str, path: &str, depth: usize, code: bool, report: &mut Report) {
-    let folded;
-    let text = if text.is_ascii() {
-        text
-    } else {
-        folded = text.chars().filter_map(fold).collect::<String>();
-        &folded
-    };
     let mut command = String::new();
     let mut command_line = 1;
     let mut offset = 0;
@@ -994,6 +1232,7 @@ fn inspect(text: &str, path: &str, depth: usize, code: bool, report: &mut Report
     let mut unpacker = false;
     let mut runners = Vec::new();
     let mut downloads = BTreeSet::new();
+    let mut imported_subprocess = false;
     for (index, raw) in text.split_inclusive('\n').enumerate() {
         let number = index + 1;
         let line = raw.trim_end();
@@ -1031,6 +1270,7 @@ fn inspect(text: &str, path: &str, depth: usize, code: bool, report: &mut Report
         let mut read = false;
         let mut in_word = false;
         let mut runner = false;
+        let mut spawn = false;
         network |= line.contains("fetch(");
         for (i, c) in line.char_indices() {
             let start = !in_word && ident(c);
@@ -1058,12 +1298,18 @@ fn inspect(text: &str, path: &str, depth: usize, code: bool, report: &mut Report
             read |= env_name(word, rest).is_some_and(sensitive)
                 || ((prefix.ends_with('$') || prefix.ends_with("${")) && sensitive(word));
             let before = &text[..offset + i];
+            imported_subprocess |=
+                word == "from" && after(rest, &["subprocess", "import"]).is_some();
+            spawn |= spawns(word, rest, imported_subprocess);
             network |= download_word(token) || sends_data(before, word, rest);
             runner |= runs_string(before, word, rest);
             unpacker |= unpacks(before, word, rest);
         }
         if runner {
             runners.push(number);
+        }
+        if spawn {
+            report.add(path, Some(number), "subprocess_spawn", Review);
         }
         if dynamic {
             report.add(path, Some(number), "eval_exec", Block);

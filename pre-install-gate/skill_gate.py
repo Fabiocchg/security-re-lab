@@ -2,6 +2,7 @@
 """Minimal offline pre-install security gate reusing static-triage-v2/re_triage.py."""
 
 import argparse
+import hashlib
 import ipaddress
 from itertools import islice
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import string
 import sys
 from types import SimpleNamespace
 import unicodedata
@@ -29,6 +31,7 @@ CODE_EXTS = {
 MANIFEST_NAMES = {"SKILL.md", "README.md", "skill.json", "manifest.json", "package.json", "pyproject.toml"}
 TRIAGE_ARGS = SimpleNamespace(strings=True, rules=[])
 SEVERITY_RANK = {"PASS": 0, "REVIEW": 2, "BLOCK": 3, "ERROR": 4}
+FINANCE_SKIP = "finance scope: skipped, not checked"
 
 # Join `\`-newline and trailing-`|` continuations so a split pipeline reads as one line.
 CONTINUATION_RE = re.compile(rb"\\\r?\n|(?<=\|)[ \t]*\r?\n")
@@ -66,7 +69,7 @@ UNPACK_RE = re.compile(
     rb",\s*[\"'`](?:base64(?:url)?|hex)[\"'`]\s*\)")  # decode takes it as 2nd argument, toString('hex') does not
 NODE_MODULES_RE = re.compile(r"(?:.*?(?:/|::))?node_modules(?=/)", re.I)
 HIDDEN_READ_RE = re.compile(
-    rb"(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s\"']+|/home/[^/\s\"']+)[/\\]\.ssh\b|"
+    rb"(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/\s\"']+)[/\\]\.ssh\b|"
     rb"Library[/\\]Keychains|\.keychain\b|"
     rb"\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain)\b|"
     rb"(?:^|[\s;|&(])(?:source|\.)\s+(?:[^\s;|&]*[/\\])?\.env(?:\.[\w-]+)?\b", re.I | re.M)
@@ -85,6 +88,25 @@ EGRESS_RE = re.compile(
     rb"\b(?:requests|httpx|aiohttp|urllib3|client|session)\s*\.\s*(?:get|head|put|patch|delete|request)\s*\(|"
     rb"\b(?:urlopen|urlretrieve|socket\s*\.\s*(?:socket|create_connection))\s*\(|"
     rb"\.\s*(?:post|send|sendall|sendto)\s*\(", re.I)
+# Match credential markers without capturing the value.
+ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+SECRET_RE = re.compile(r"""
+    sbp_ | sb_secret_ | ghp_ | (?:akia|asia)[a-z0-9_-]{16} | aiza[a-z0-9_-]{35}
+    | (?<![a-z0-9])(?:
+        sk- | (?:gh[ousr]_|github_pat_|glpat-|xox[bpars]-|sk_|rk_live_|xapp-)[a-z0-9_-]{12}
+        | npm_[a-z0-9_-]{36} | hf_[a-z0-9_-]{34} | (?:pypi-|ya29\.)[a-z0-9_-]{16}
+        | bearer[ \t][^\S\n]*[a-z0-9_.~+/-]{8}
+    )
+    | (?<![0-9])[0-9]{8,10}:aa[a-z0-9_-]{33}
+    | ://[^:/?#"'\s]+:[^/?#"'\s]+@
+    | (?:api[_-]?key|access[_-]?key|token|password|passwd|secret|pwd)
+      ["']*[^\S\n]*[:=][^\S\n]*
+      (?!os\.getenv|os\.environ|process\.env|std::env|getenv\(|(?:true|false|none|null)(?![a-z0-9_]))
+      ["']?[^\s'"$<>{}\[\],;=]{4}
+""", re.X)
+JWT_HEADER_RE = re.compile(r"(?<![a-z0-9])eyj[a-z0-9_-]{8,}")
+JWT_TAIL_RE = re.compile(r"\.[a-z0-9_-]+\.[a-z0-9_-]")
+PATH_TOKEN_RE = re.compile(r"""[^\s'"()\[\]=,;]+""")
 
 
 def add_finding(findings, severity, rule, path, detail):
@@ -161,6 +183,47 @@ def nfkc(data):
     return data if data.isascii() else unicodedata.normalize("NFKC", data.decode("utf-8", "replace")).encode()
 
 
+def folded_text(data):
+    """Match the Rust gate's removal of invisible format controls before NFKC."""
+    text = data.decode("utf-8", "replace")
+    if text.isascii():
+        return text
+    ignored = {ord(c): None for c in set(text) if unicodedata.category(c) == "Cf"
+               or c in "\u034f\u2065" or "\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef"}
+    return unicodedata.normalize("NFKC", text.translate(ignored))
+
+
+def hardcoded_secret(text):
+    text = text.translate(ASCII_LOWER)
+    if SECRET_RE.search(text):
+        return True
+    if "-----begin " in text and any("private key-----" in line.partition("-----begin ")[2]
+                                     for line in text.split("\n")):
+        return True
+    # Consume each candidate header once, even with repeated markers in a long token.
+    return "eyj" in text and any(JWT_TAIL_RE.match(text, m.end()) for m in JWT_HEADER_RE.finditer(text))
+
+
+def path_escape(text, depth):
+    if "../" not in text and "..\\" not in text:
+        return False
+    for token in PATH_TOKEN_RE.finditer(text):
+        path = token[0].replace("\\", "/")
+        if "../" not in path:
+            continue
+        if path.startswith("/"):
+            return True
+        remaining = depth
+        for part in path.split("/"):
+            if part == "..":
+                if not remaining:
+                    return True
+                remaining -= 1
+            elif part not in ("", "."):
+                remaining += 1
+    return False
+
+
 def runs_download(text):
     """True when a file written by curl/wget is later run, sourced or made executable (one regex pass)."""
     # ponytail: first 256 downloads only, matched after the first one; per-name offsets if that misfires.
@@ -170,9 +233,19 @@ def runs_download(text):
     return bool(names) and bool(re.search(RUN_FILE + rb"(?:" + alt + rb")(?![\w.-])", text[found[0].end():], re.I | re.M))
 
 
+class FinanceSkipped(Exception):
+    """A reserved name was encountered. Do not report the name or a partial scan."""
+
+
+def check_scope(parts):
+    if any(unicodedata.normalize("NFKC", part).casefold().startswith("fin-") for part in parts):
+        raise FinanceSkipped
+
+
 def collect_target(target, findings):
     """Collect regular files without following symlinks; detect symlink escapes."""
     target_path = Path(target)
+    check_scope(target_path.absolute().parts)
     if not os.path.lexists(target):
         raise FileNotFoundError(target)
     files, exec_paths, root_is_link = {}, set(), os.path.islink(target)
@@ -180,11 +253,12 @@ def collect_target(target, findings):
 
     def check_symlink(link_path, rel):
         raw = os.readlink(link_path)
+        check_scope(Path(raw).parts)
         dest = Path(raw).resolve() if os.path.isabs(raw) else (Path(link_path).parent.resolve() / raw).resolve()
         if not dest.is_relative_to(root_real):
-            add_finding(findings, "BLOCK", "symlink_escape", rel, f"symlink points outside target root: {raw}")
+            add_finding(findings, "BLOCK", "symlink_escape", rel, "symlink points outside target root")
         else:
-            add_finding(findings, "REVIEW", "internal_symlink", rel, f"symlink not followed: {raw}")
+            add_finding(findings, "REVIEW", "internal_symlink", rel, "symlink not followed")
 
     if root_is_link:
         check_symlink(target, target_path.name)
@@ -205,6 +279,7 @@ def collect_target(target, findings):
         with os.scandir(dir_path) as it:
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
+            check_scope((entry.name,))
             count += 1
             if count > MAX_FILES:
                 add_finding(findings, "BLOCK", "file_limit", prefix or ".", f"stopped after {MAX_FILES} entries")
@@ -220,7 +295,7 @@ def collect_target(target, findings):
                         exec_paths.add(rel)
                     data = read_nofollow(entry.path)
                 except OSError as exc:
-                    add_finding(findings, "BLOCK", "unreadable_file", rel, f"cannot read file: {exc}")
+                    add_finding(findings, "BLOCK", "unreadable_file", rel, f"cannot read file ({type(exc).__name__})")
                     continue
                 if data is None:
                     add_finding(findings, "BLOCK", "special_file", rel, "file changed type during scan")
@@ -233,13 +308,20 @@ def collect_target(target, findings):
     return files, exec_paths
 
 
-def scan_file(rel, data, declared_urls, findings, is_exec=False):
+def scan_file(rel, data, declared_urls, findings, is_exec=False, *, member_path=None):
     triage = re_triage.analyze(data, TRIAGE_ARGS)
     hits = triage.get("indicators", {}).get("hits", {})
     name = Path(rel).name
     code_like = Path(rel).suffix.lower() in CODE_EXTS or name.startswith(".") or data.startswith(b"#!") or is_exec
     if len(data) >= MAX_FILE_BYTES:
         add_finding(findings, "REVIEW", "file_truncated", rel, f"file reached {MAX_FILE_BYTES}-byte scan cap")
+
+    text = folded_text(data)
+    if hardcoded_secret(text):
+        add_finding(findings, "BLOCK", "hardcoded_secret", rel, "embedded credential value")
+    # Measure from the ZIP root for members. A literal "::" in a filename is not a boundary.
+    if path_escape(text, len(Path(member_path or rel).parent.parts)):
+        add_finding(findings, "BLOCK", "path_escape", rel, "path in content escapes the package root")
 
     joined = CONTINUATION_RE.sub(b" ", data)
     if "download_exec" in hits or PIPE_SHELL_RE.search(joined):
@@ -284,20 +366,38 @@ def scan_file(rel, data, declared_urls, findings, is_exec=False):
         if is_local_url(url):
             continue
         if is_suspicious_url(url):
-            add_finding(findings, "REVIEW", "suspicious_url", rel, f"non-HTTPS or raw-IP URL: {url}")
+            add_finding(findings, "REVIEW", "suspicious_url", rel, "non-HTTPS, numeric or malformed URL")
         elif not is_manifest and url not in declared_urls:
-            add_finding(findings, "REVIEW", "undeclared_external_url", rel, f"undeclared external URL: {url}")
+            add_finding(findings, "REVIEW", "undeclared_external_url", rel, "undeclared external URL")
         elif not is_manifest and code_like:  # the author writes the manifest too, so listing a URL proves nothing
-            add_finding(findings, "REVIEW", "declared_external_url", rel, f"external URL in code: {url}")
+            add_finding(findings, "REVIEW", "declared_external_url", rel, "external URL in code")
 
     return {"path": rel, "bytes": triage["bytes"], "header": triage["header"], "entropy": triage["entropy_bits_per_byte"]}
 
 
-def scan_target(target):
+def scan_target(target, *, hash_paths=False):
+    def report_path(path):
+        if hash_paths or hardcoded_secret(folded_text(os.fsencode(path))):
+            return path_id(path)
+        return path
+
+    try:
+        report = _scan_target(target)
+    except FinanceSkipped:
+        return {"verdict": "ERROR", "exit_code": 4, "reason": FINANCE_SKIP, "target": None,
+                "files_scanned": 0, "finding_count": 0, "findings": [], "items": []}
+    if report["target"] is not None:
+        report["target"] = report_path(report["target"])
+    for row in report["items"] + report["findings"]:
+        row["path"] = report_path(row["path"])
+    return report
+
+
+def _scan_target(target):
     findings = []
     raw_files, exec_paths = collect_target(target, findings)
     single_root = len(raw_files) == 1
-    files = {}
+    files, member_paths = {}, {}
     for rel, data in sorted(raw_files.items()):
         kind = detect_archive_kind(data)
         if kind == "zip":
@@ -307,14 +407,16 @@ def scan_target(target):
             try:
                 members = re_triage.zip_members(data)
             except (Hold, zipfile.BadZipFile, zlib.error, EOFError) as exc:
-                add_finding(findings, "BLOCK", "unsafe_archive", rel, f"archive failed static layout check: {exc}")
+                add_finding(findings, "BLOCK", "unsafe_archive", rel, f"archive failed layout check ({type(exc).__name__})")
                 continue
             for member_rel, member_data in members.items():
+                check_scope(Path(member_rel).parts)
                 key = member_rel if single_root else f"{rel}::{member_rel}"
                 if detect_archive_kind(member_data) is not None:
                     add_finding(findings, "BLOCK", "nested_archive", key, "nested archive inside ZIP blocked for manual inspection")
                 else:
                     files[key] = member_data
+                    member_paths[key] = member_rel
         elif kind is not None:
             add_finding(findings, "BLOCK", "unsupported_archive", rel, f"compressed/archive format ({kind}) blocked for manual inspection")
         else:
@@ -324,12 +426,16 @@ def scan_target(target):
         add_finding(findings, "BLOCK", "bundled_node_modules", root, "ships its own node_modules instead of declaring packages")
 
     declared_urls = {u for rel, data in files.items() if Path(rel).name in MANIFEST_NAMES for u in extract_urls(data)}
-    items = [scan_file(rel, data, declared_urls, findings, is_exec=(rel in exec_paths)) for rel, data in sorted(files.items())]
-    verdict = max((f["severity"] for f in findings), key=lambda s: SEVERITY_RANK[s], default="PASS")
-    return {
-        "verdict": verdict, "exit_code": SEVERITY_RANK[verdict], "target": str(target),
+    items = [scan_file(rel, data, declared_urls, findings, is_exec=rel in exec_paths,
+                       member_path=member_paths.get(rel)) for rel, data in sorted(files.items())]
+    verdict = max((f["severity"] for f in findings), key=SEVERITY_RANK.get, default="PASS") if items else "ERROR"
+    report = {
+        "verdict": verdict, "exit_code": SEVERITY_RANK[verdict], "target": str(target) if items else None,
         "files_scanned": len(items), "finding_count": len(findings), "findings": findings, "items": items,
     }
+    if not items:
+        report["reason"] = "NO_FILES_SCANNED"
+    return report
 
 
 def emit(text, stream):
@@ -341,12 +447,22 @@ def emit(text, stream):
         raise
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("invalid arguments")
+
+
+def path_id(path):
+    """Keep report rows linkable without printing the input names."""
+    return "sha256:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+
+
 def main(argv=None):
     """Exit only with the documented codes 0/2/3/4; any crash, even mid-print, is 4 (ERROR)."""
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Offline pre-install security gate for skills, scripts, and models.")
+    parser = Parser(description="Offline pre-install security gate. Output identifies paths by SHA-256.")
     parser.add_argument("target", help="path to downloaded skill folder, script, archive, or binary/model directory")
     parser.add_argument("--json", action="store_true", help="emit JSON report to stdout")
     try:
@@ -354,16 +470,18 @@ def main(argv=None):
     except SystemExit as exc:  # argparse uses 2, which would read as REVIEW
         return 0 if exc.code in (0, None) else 4
     try:
-        report = scan_target(args.target)
+        report = scan_target(args.target, hash_paths=True)
         if args.json:
             emit(json.dumps(report, sort_keys=True), sys.stdout)
         else:
             lines = [f"VERDICT: {report['verdict']} (files={report['files_scanned']}, findings={report['finding_count']})"]
+            if "reason" in report:
+                lines.append(report["reason"])
             lines += [f"  [{f['severity']}] {f['rule']} ({f['path']}): {f['detail']}" for f in report["findings"]]
             emit("\n".join(lines), sys.stdout)
         return report["exit_code"]
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - never exit 1 or report a partial verdict
-        error = str(exc) or type(exc).__name__
+        error = type(exc).__name__
         try:
             if args.json:
                 emit(json.dumps({"verdict": "ERROR", "exit_code": 4, "error": error}, sort_keys=True), sys.stdout)

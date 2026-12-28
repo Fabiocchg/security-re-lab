@@ -64,3 +64,28 @@ python3 -IBS -m unittest discover -s . -p 'test_sec_lab.py' -v
 ```
 
 The suite covers all three formats, changed grants and files, expiry during review, link refusal and preview bounds. CI targets Python 3.11 and 3.14 and checks tracked paths and bytes for private data.
+
+## AI Agent and MCP Security Modules
+
+Every module below is offline-first and uses only the Python standard library (plus Rust in `pre-install-gate/rust-gate` and `skill-forge-cli/rust`):
+
+### Core gates and tooling
+- `pre-install-gate/` — static Python and Rust gate for agent skills and MCP configurations
+- `static-triage-v2/` — offline static binary triage helpers
+- `skill-forge-cli/` — offline skill validation and packaging CLI
+- `dual-gate-runner/` — two-stage offline gate runner
+- `quarantine-runner/` — isolated quarantine execution helper
+
+### MCP and LLM runtime guards
+- `mcp-firewall-proxy/` — fail-closed MCP request and response guard
+- `mcp-schema-fuzz-tester/` — offline MCP tool schema fuzzing harness
+- `mcp-supply-chain-manifest-signer/` — integrity checks for MCP manifests
+- `llm-tool-arg-schema-validator-lib/` — strict tool argument schema validation
+- `local-llm-output-policy-filter/` — fail-closed local model output policy filter
+
+### Defensive parser and input guards
+- `agent-unicode-trojan-source-scanner-lib/` — bidirectional and invisible Unicode scanner
+- `agent-jwt-claims-failclosed-verifier-lib/` — fail-closed JWT claim verification
+- `agent-json-depth-bomb-guard-lib/` — bounded JSON nesting depth guard
+- `agent-xml-xxe-bomb-guard-lib/` — XML entity and expansion guard
+- `agent-markdown-xss-link-sanitizer-lib/` — safe Markdown link and XSS sanitizer

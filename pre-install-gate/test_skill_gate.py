@@ -28,9 +28,141 @@ def write_files(root, mapping):
 class SkillGateTests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run(
-            [sys.executable, str(GATE), *args],
+            [sys.executable, "-IBS", str(GATE), *args],
             capture_output=True, text=True, check=False,
         )
+
+    def test_negative_empty_tree_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for folder in (Path(tmp), Path(tmp) / "nested"):
+                folder.mkdir(exist_ok=True)
+                proc = self.run_cli("--json", tmp)
+                report = json.loads(proc.stdout)
+                self.assertEqual((proc.returncode, report["verdict"], report["files_scanned"]),
+                                 (4, "ERROR", 0))
+                self.assertNotIn(tmp, proc.stdout)
+
+    def test_negative_restricted_names_are_skipped_before_opening(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "safe").touch()
+            (root / "FiN-withheld").symlink_to("missing")
+            for target in (root, root / "fin-withheld" / "missing"):
+                for flags in ([], ["--json"]):
+                    proc = self.run_cli(*flags, str(target))
+                    self.assertEqual(proc.returncode, 4)
+                    self.assertIn("finance scope: skipped, not checked", proc.stdout)
+                    self.assertNotIn("withheld", proc.stdout + proc.stderr)
+                    self.assertNotIn(tmp, proc.stdout + proc.stderr)
+
+    def test_negative_cli_keeps_paths_links_and_url_values_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "withheld.py"
+            script.write_text("https://example.invalid/path?query=private-value\n")
+            (root / "alias").symlink_to("hidden-destination")
+            for args, code in (([tmp], 2), (["--json", tmp], 2), (["--bad", "extra", tmp], 4)):
+                with self.subTest(json_output="--json" in args, code=code):
+                    proc = self.run_cli(*args)
+                    self.assertEqual(proc.returncode, code)
+                    output = proc.stdout + proc.stderr
+                    self.assertFalse(any(value in output for value in
+                                         (tmp, "withheld", "example.invalid", "private-value", "hidden-destination")))
+                    if "--json" in args:
+                        data = json.loads(proc.stdout)
+                        rows = {r["rule"]: r["path"] for r in data["findings"]}
+                        self.assertEqual(rows["undeclared_external_url"], data["items"][0]["path"])
+                        self.assertIn("internal_symlink", rows)
+            self.assertEqual(skill_gate.scan_target(root)["items"][0]["path"], script.name)
+
+    def test_negative_f1_p2_blocks_literal_and_token_values_in_documents(self):
+        shapes = (
+            'service_API-key = "abcd"', '{"password": "abcd"}', "ACCESS_KEY: demo",
+            "TOKEN = 'false'", "ａｐｉ＿ｋｅｙ = demo", "s\u200becret = demo",
+            "sk-", "ghp_", "sb_secret_", "-----BEGIN " + "PRIVATE KEY-----",
+            "AKIA" + "Z" * 16, "AIza" + "Z" * 35, "github_pat_" + "Z" * 12,
+            "xoxb-" + "Z" * 12, "Bearer " + "Z" * 8, "eyJ" + "Z" * 8 + ".a.b",
+            "123456789:AA" + "Z" * 33, "https://demo:%s@example.invalid" % ("Z" * 8),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, value in enumerate(shapes):
+                with self.subTest(case=index):
+                    write_files(tmp, {"README.md": "# Example\n" + value})
+                    report = skill_gate.scan_target(tmp)
+                    self.assertEqual((report["verdict"], report["exit_code"]), ("BLOCK", 3))
+                    self.assertIn("hardcoded_secret", {f["rule"] for f in report["findings"]})
+
+    def test_negative_f1_p3_blocks_only_paths_above_the_package_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_files(tmp, {
+                "data": "open('../../../outside')",
+                "src/config": r'path="..\..\outside"',
+                "src/other": "path = 'lib/../../../outside'",
+                "note": "．．／outside",
+                "src/safe": "open('../README.md')",
+                "src/config::example": "open('../README.md')",
+                "safe": "dir/../data\n.../data",
+            })
+            report = skill_gate.scan_target(tmp)
+            self.assertEqual((report["verdict"], report["exit_code"]), ("BLOCK", 3))
+            self.assertEqual({f["path"] for f in report["findings"] if f["rule"] == "path_escape"},
+                             {"data", "src/config", "src/other", "note"})
+
+    def test_negative_f1_archive_member_depth_starts_at_archive_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_files(tmp, {"doc": "ok", "sub/doc": "ok"})
+            with zipfile.ZipFile(Path(tmp) / "sub/pkg.zip", "w") as archive:
+                archive.writestr("a", "../outside")
+                archive.writestr("src/b", "../inside")
+            report = skill_gate.scan_target(tmp)
+            self.assertEqual(report["exit_code"], 3)
+            self.assertEqual([r["path"] for r in report["findings"] if r["rule"] == "path_escape"],
+                             ["sub/pkg.zip::a"])
+
+    def test_negative_f1_secret_is_redacted_in_findings_and_both_cli_formats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            canary = "withheld-" + "Z" * 16
+            write_files(tmp, {"note": "token = '%s'\nhttps://demo:%s@example.invalid/" % (canary, canary)})
+            self.assertFalse(canary in json.dumps(skill_gate.scan_target(tmp)))
+            for flags in ([], ["--json"]):
+                with self.subTest(json_output=bool(flags)):
+                    proc = self.run_cli(*flags, tmp)
+                    self.assertFalse(any(s in proc.stdout + proc.stderr for s in (canary, "withheld", tmp)))
+                    self.assertEqual(proc.returncode, 3)
+                    self.assertIn("hardcoded_secret", proc.stdout)
+
+    def test_negative_supabase_values_in_paths_stay_out_of_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for prefix in ("sbp_", "sb_secret_"):
+                with self.subTest(prefix=prefix):
+                    value = prefix + "ab12" * 10
+                    target = Path(tmp) / (value + ".md")
+                    target.write_text(value)
+                    report = skill_gate.scan_target(target)
+                    self.assertFalse(value in json.dumps(report))
+                    self.assertEqual(report["exit_code"], 3)
+                    self.assertEqual(report["findings"][0]["path"], report["items"][0]["path"])
+
+    def test_negative_supabase_cli_blocks_without_echoing_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for prefix in ("sbp_", "sb_secret_"):
+                body = "d3ac" * 10
+                write_files(tmp, {"note": prefix + body})
+                for flags in ([], ["--json"]):
+                    with self.subTest(prefix=prefix, json_output=bool(flags)):
+                        proc = self.run_cli(*flags, tmp)
+                        self.assertFalse(any(s in proc.stdout + proc.stderr for s in (prefix, body)))
+                        self.assertEqual(proc.returncode, 3)
+                        self.assertIn("hardcoded_secret", proc.stdout)
+
+    def test_f1_references_and_short_lookalikes_stay_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_files(tmp, {"note": (
+                "token = getenv('NAME')\nsecret: false\npassword: null\napi_key = $VALUE\n"
+                "access_key = os.environ['NAME']\npwd = process.env.NAME\npassword: abc\n"
+                "my-task-list\nmask_value_is_long_here\nsecret:\nother text\n"
+            )})
+            self.assertEqual(skill_gate.scan_target(tmp)["verdict"], "PASS")
 
     def test_pass_clean_skill_and_model_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,7 +277,8 @@ class SkillGateTests(unittest.TestCase):
             root_link = Path(outer) / "root_escape"
             os.symlink("/etc/hosts", root_link)
             root_report = skill_gate.scan_target(root_link)
-            self.assertEqual(root_report["verdict"], "BLOCK")
+            self.assertEqual(root_report["verdict"], "ERROR")
+            self.assertEqual(root_report["findings"][0]["severity"], "BLOCK")
             self.assertEqual(root_report["files_scanned"], 0)
             self.assertEqual(root_report["findings"][0]["rule"], "symlink_escape")
 
@@ -171,7 +304,8 @@ class SkillGateTests(unittest.TestCase):
                 zf.writestr("../escape.txt", b"boom")
             bad_zip.write_bytes(buf.getvalue())
             proc = self.run_cli("--json", str(bad_zip))
-            self.assertEqual(proc.returncode, 3)
+            self.assertEqual(proc.returncode, 4)
+            self.assertEqual(json.loads(proc.stdout)["findings"][0]["severity"], "BLOCK")
             self.assertEqual(json.loads(proc.stdout)["findings"][0]["rule"], "unsafe_archive")
 
             missing = self.run_cli("--json", str(Path(tmp) / "does-not-exist"))
@@ -197,7 +331,8 @@ class SkillGateTests(unittest.TestCase):
                 ti.size = len(payload)
                 tf.addfile(ti, io.BytesIO(payload))
             proc_tgz = self.run_cli("--json", str(tgz))
-            self.assertEqual(proc_tgz.returncode, 3)
+            self.assertEqual(proc_tgz.returncode, 4)
+            self.assertEqual(json.loads(proc_tgz.stdout)["findings"][0]["severity"], "BLOCK")
             self.assertIn("unsupported_archive", {f["rule"] for f in json.loads(proc_tgz.stdout)["findings"]})
 
             nested_dir = Path(tmp) / "pkg"
@@ -216,7 +351,8 @@ class SkillGateTests(unittest.TestCase):
             corrupt = Path(tmp) / "corrupt.zip"
             corrupt.write_bytes(b"PK\x03\x04not-a-valid-zip-body")
             proc_zip = self.run_cli("--json", str(corrupt))
-            self.assertEqual(proc_zip.returncode, 3)
+            self.assertEqual(proc_zip.returncode, 4)
+            self.assertEqual(json.loads(proc_zip.stdout)["findings"][0]["severity"], "BLOCK")
             self.assertIn("unsafe_archive", {f["rule"] for f in json.loads(proc_zip.stdout)["findings"]})
 
             unreadable_dir = Path(tmp) / "dir_unreadable"
@@ -226,7 +362,8 @@ class SkillGateTests(unittest.TestCase):
             os.chmod(secret_file, 0)
             try:
                 proc_unr = self.run_cli("--json", str(unreadable_dir))
-                self.assertEqual(proc_unr.returncode, 3)
+                self.assertEqual(proc_unr.returncode, 4)
+                self.assertEqual(json.loads(proc_unr.stdout)["findings"][0]["severity"], "BLOCK")
                 self.assertIn("unreadable_file", {f["rule"] for f in json.loads(proc_unr.stdout)["findings"]})
             finally:
                 os.chmod(secret_file, 0o600)

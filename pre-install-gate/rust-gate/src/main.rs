@@ -13,7 +13,9 @@ Usage: rust-gate [--json] [--summary-only] <file-or-directory>
 Read-only, offline checks for a local skill. Use a stable directory without
 concurrent writers. Use a direct path without symlinks or parent components.
 Scans up to 500 files through 8 directory levels below the root. Truncated
-scans block; files over 1 MiB require review. Links are never followed.
+scans block. Empty scans and files over 1 MiB return ERROR. Links are
+never followed. Entries named fin-* are skipped. Locations are anonymous
+entry numbers assigned in sorted traversal order.
 A pass cannot guarantee safety.
 
   --json          Print one deterministic JSON report
@@ -27,8 +29,17 @@ fn render(report: &Report, json: bool, summary: bool) -> (Verdict, String) {
     let status = verdict.name();
     let files = report.files_scanned;
     let count = report.findings.len();
+    let skipped = report
+        .findings
+        .iter()
+        .any(|f| f.rule == "finance_scope_skipped");
+    const NOTICE: &str = "finance scope: skipped, not checked";
     if !json {
         let mut table = format!("VERDICT: {status} (files={files}, findings={count})");
+        if skipped {
+            table.push('\n');
+            table.push_str(NOTICE);
+        }
         if !summary && count > 0 {
             table.push_str(&format!("\n{:<24} {:>7}  FILE", "RULE", "LINE"));
             for f in &report.findings {
@@ -39,8 +50,7 @@ fn render(report: &Report, json: bool, summary: bool) -> (Verdict, String) {
         return (verdict, table);
     }
 
-    // Field names are sorted. Rule IDs are constants and scan() emits only
-    // ASCII labels without quotes, backslashes or control characters.
+    // Only constants and anonymous entry numbers reach the renderer.
     let first = report
         .findings
         .iter()
@@ -61,6 +71,9 @@ fn render(report: &Report, json: bool, summary: bool) -> (Verdict, String) {
             ));
         }
         rows.push_str("],");
+        if skipped {
+            rows.push_str(&format!(r#""notice":"{NOTICE}","#));
+        }
     }
     (
         verdict,

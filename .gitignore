@@ -8,6 +8,30 @@
 !/skill-forge-cli/**
 !/docs/
 !/docs/**
+!/mcp-firewall-proxy/
+!/mcp-firewall-proxy/**
+!/mcp-schema-fuzz-tester/
+!/mcp-schema-fuzz-tester/**
+!/mcp-supply-chain-manifest-signer/
+!/mcp-supply-chain-manifest-signer/**
+!/llm-tool-arg-schema-validator-lib/
+!/llm-tool-arg-schema-validator-lib/**
+!/local-llm-output-policy-filter/
+!/local-llm-output-policy-filter/**
+!/dual-gate-runner/
+!/dual-gate-runner/**
+!/quarantine-runner/
+!/quarantine-runner/**
+!/agent-unicode-trojan-source-scanner-lib/
+!/agent-unicode-trojan-source-scanner-lib/**
+!/agent-jwt-claims-failclosed-verifier-lib/
+!/agent-jwt-claims-failclosed-verifier-lib/**
+!/agent-json-depth-bomb-guard-lib/
+!/agent-json-depth-bomb-guard-lib/**
+!/agent-xml-xxe-bomb-guard-lib/
+!/agent-xml-xxe-bomb-guard-lib/**
+!/agent-markdown-xss-link-sanitizer-lib/
+!/agent-markdown-xss-link-sanitizer-lib/**
 
 # Keep local files and build output out of the allowed trees too.
 RESULT.md
