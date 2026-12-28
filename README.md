@@ -82,6 +82,8 @@ Every module below is offline-first and uses only the Python standard library (p
 - `mcp-supply-chain-manifest-signer/` — integrity checks for MCP manifests
 - `llm-tool-arg-schema-validator-lib/` — strict tool argument schema validation
 - `local-llm-output-policy-filter/` — fail-closed local model output policy filter
+- `mcp-tool-rugpull-live-diff-guard/` — SHA-256 tool pinning and live rug-pull drift guard
+- `mcp-agent-iam-token-exchange-guard-lib/` — fail-closed agent IAM token-exchange policy guard
 
 ### Defensive parser and input guards
 - `agent-unicode-trojan-source-scanner-lib/` — bidirectional and invisible Unicode scanner

@@ -32,6 +32,10 @@
 !/agent-xml-xxe-bomb-guard-lib/**
 !/agent-markdown-xss-link-sanitizer-lib/
 !/agent-markdown-xss-link-sanitizer-lib/**
+!/mcp-tool-rugpull-live-diff-guard/
+!/mcp-tool-rugpull-live-diff-guard/**
+!/mcp-agent-iam-token-exchange-guard-lib/
+!/mcp-agent-iam-token-exchange-guard-lib/**
 
 # Keep local files and build output out of the allowed trees too.
 RESULT.md
